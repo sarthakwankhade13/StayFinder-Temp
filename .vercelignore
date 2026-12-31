@@ -1,0 +1,10 @@
+secrets.local.json
+.env
+.env.*
+.venv/
+venv/
+__pycache__/
+profiles/
+room_images/
+uploads/
+*.xlsx
