@@ -23,4 +23,4 @@ os.environ.setdefault(
 
 # Export the web application instead of opening a browser or binding port 8550.
 # Vercel supplies the HTTP/ASGI server and routes requests to this object.
-app = ft.app(target=main, export_asgi_app=True, upload_dir="uploads")
+app = ft.app(target=main, export_asgi_app=True, upload_dir=str(Path("uploads").resolve()))

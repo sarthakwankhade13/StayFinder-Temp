@@ -719,7 +719,7 @@ class StayFinderApp:
         def on_result(e):
             if e.files:
                 f = e.files[0]
-                saved["name"] = f"{int(time.time())}_{f.name}"
+                saved["name"] = secrets.token_hex(16)
                 url = self.page.get_upload_url(saved["name"], 600)
                 picker.upload([ft.FilePickerUploadFile(f.name, upload_url=url)])
 
@@ -790,7 +790,12 @@ fetch(location.href,{method:'POST',body:this.files[0]})
                 try: self.page.update()
                 except: pass
 
-        capture_btn.on_click = pick_photo
+        if os.environ.get("VERCEL"):
+            capture_btn.on_click = lambda e: picker.pick_files(
+                allow_multiple=False, file_type=ft.FilePickerFileType.IMAGE
+            )
+        else:
+            capture_btn.on_click = pick_photo
 
         return ft.Column([
             ft.Text("Final Step: Click the button below to choose your profile picture and finish account creation.", size=14, color=TEXT),

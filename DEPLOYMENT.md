@@ -46,8 +46,8 @@ relying on this deployment for bookings.
 On Vercel, relative file writes use temporary storage. Existing photo paths and
 Excel exports are not durable across instances or deployments. Move persistent
 photos to object storage (such as Supabase Storage) before relying on photo
-uploads in production. The existing camera helper also starts a separate local
-HTTP server; that workflow needs adaptation for hosted use.
+uploads in production. On Vercel, registration uses the browser file picker
+and uploads through the app's HTTPS endpoint.
 
 Documentation:
 - https://vercel.com/docs/functions/runtimes/python
