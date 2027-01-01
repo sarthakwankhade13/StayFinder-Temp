@@ -13,7 +13,13 @@ The Windows launcher remains available for local use.
 - Clear any custom Build Command or Output Directory left from a static site.
 - Enable Fluid compute for WebSocket support. Flet requires a WebSocket
   connection between the browser and Python application.
-- Add `SUPABASE_URL`, `SUPABASE_KEY`, `APP_PASSWORD`, and a stable random
+- Registration email codes use Supabase Auth. Enable the Email provider and
+  new user signups. Include `{{ .Token }}` in the Magic Link and Confirm
+  signup email templates. Configure a mail provider in Supabase Auth for
+  delivery to people outside the project team.
+- For other application emails (including booking notifications), set
+  `SENDER_EMAIL` and `APP_PASSWORD` for the Gmail account you control.
+- Add `SUPABASE_URL`, `SUPABASE_KEY`, and a stable random
   `FLET_SECRET_KEY` as server-side environment variables for Production and
   any Preview deployments that need these services. Use the values from your
   local settings; do not commit or upload `secrets.local.json`.

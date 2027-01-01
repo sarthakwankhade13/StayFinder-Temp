@@ -3,7 +3,6 @@ import hashlib
 import json
 import secrets
 import os
-import random
 import shutil
 import smtplib
 import threading
@@ -31,7 +30,7 @@ try:
 except FileNotFoundError:
     _local_settings = {}
 
-SENDER_EMAIL = "stayfinder2026@gmail.com"
+SENDER_EMAIL = os.environ.get("SENDER_EMAIL", _local_settings.get("SENDER_EMAIL", "")).strip()
 APP_PASSWORD = os.environ.get("APP_PASSWORD", _local_settings.get("APP_PASSWORD", ""))
 SUPPORT_EMAIL = "sandhyamali2008@gmail.com"
 
@@ -69,10 +68,10 @@ TAMP_BLACK_B64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYA
 # ============================================================
 #  BACKEND LOGIC & CLOUD HELPERS
 # ============================================================
-def generate_otp():
-    return str(random.randint(1000, 9999))
-
 def send_email(to_email, subject, body):
+    if not SENDER_EMAIL or not APP_PASSWORD:
+        print("Email Error: configure SENDER_EMAIL and APP_PASSWORD", flush=True)
+        return False
     try:
         msg = EmailMessage()
         msg["From"] = SENDER_EMAIL
@@ -398,11 +397,7 @@ def section_title(text, icon=None):
 class StayFinderApp:
     def __init__(self, page: ft.Page):
         self.page = page
-        self.pending_otp = None
         self.current_dialog = None
-        self._otp_body_builder = None
-        self._otp_subject = None
-        self._otp_send_to = None
         self.reg = {}
         self.reg_entity = None
         self.reg_step = 1
@@ -540,83 +535,48 @@ class StayFinderApp:
         else: content = self.reg_step_photo()
         self.set_body(self.wizard_wrapper(title, step, 4, content), [self.home_btn()])
 
-    def start_otp_cooldown(self, btn_ctrl):
-        def cooldown_timer():
-            for remaining in range(29, 0, -1):
-                if btn_ctrl:
-                    try:
-                        btn_ctrl.disabled = True
-                        btn_ctrl.text = f"Resend OTP ({remaining}s)"
-                        self.page.update()
-                    except Exception:
-                        pass
-                time.sleep(1)
-            
-            if btn_ctrl:
-                try:
-                    btn_ctrl.disabled = False
-                    btn_ctrl.text = "Resend OTP"
-                    self.page.update()
-                except Exception:
-                    pass
+    def request_registration_code(self, email, send_btn, err):
+        send_btn.disabled = True
+        err.value = ""
+        self.page.update()
+        try:
+            # Verification signs in this client. Never share it across visitors.
+            client = create_client(SUPABASE_URL, SUPABASE_KEY)
+            client.auth.sign_in_with_otp({"email": email})
+        except Exception as exc:
+            print("Supabase OTP request failed:", getattr(exc, "code", type(exc).__name__), flush=True)
+            err.value = "Could not request a code. Please try again later."
+            return
+        finally:
+            send_btn.disabled = False
+            self.page.update()
 
-        threading.Thread(target=cooldown_timer, daemon=True).start()
+        field = styled_field("Email verification code", keyboard=ft.KeyboardType.NUMBER)
+        message = ft.Text("", color=DANGER, size=13)
 
-    def send_and_verify_otp(self, send_to_email, subject, body_builder, purpose_label, display_target, on_verified, btn_ctrl=None):
-        if btn_ctrl:
-            btn_ctrl.disabled = True
-            btn_ctrl.text = "Sending OTP..."
-            try:
-                self.page.update()
-            except Exception:
-                pass
-
-        self.pending_otp = generate_otp()
-        self._otp_body_builder = body_builder
-        self._otp_subject = subject
-        self._otp_send_to = send_to_email
-        self.snack(f"Sending OTP to {display_target} ...", ACCENT)
-        
-        self.open_otp_dialog(display_target, purpose_label, on_verified)
-        self.start_otp_cooldown(btn_ctrl)
-
-        def background_send():
-            success = send_email(send_to_email, subject, body_builder(self.pending_otp))
-            if success:
-                self.snack("OTP sent successfully!", SUCCESS)
-            else:
-                self.snack("Could not send OTP. Check console for error.", DANGER)
-
-        threading.Thread(target=background_send, daemon=True).start()
-
-    def open_otp_dialog(self, display_target, purpose_label, on_verified):
-        self.close_dialog()
-        otp_field = styled_field("4-digit OTP", keyboard=ft.KeyboardType.NUMBER, max_length=4)
-        err = ft.Text("", color=DANGER, size=13)
-        
         def verify(e):
-            if otp_field.value and otp_field.value.strip() == self.pending_otp:
-                self.close_dialog()
-                on_verified()
-            else:
-                err.value = "Invalid OTP. Please try again."
-                try:
-                    self.page.update()
-                except Exception:
-                    pass
-                
-        dlg = ft.AlertDialog(
-            modal=True, 
-            bgcolor=SURFACE, 
-            title=ft.Text(f"Verify {purpose_label}", color=TEXT), 
-            content=ft.Column([
-                ft.Text(f"Enter OTP sent to {display_target}", color=MUTED, size=14), 
-                otp_field, 
-                err
-            ], tight=True, width=320), 
-            actions=[primary_button("Verify", on_click=verify)]
-        )
-        self.open_dialog(dlg)
+            try:
+                result = client.auth.verify_otp({
+                    "email": email, "token": (field.value or "").strip(), "type": "email"
+                })
+                if not result.user or (result.user.email or "").lower() != email.lower():
+                    raise ValueError("Email verification incomplete")
+            except Exception as exc:
+                print("Supabase OTP verification failed:", getattr(exc, "code", type(exc).__name__), flush=True)
+                message.value = "Could not verify this code. Try again or request a new one."
+                self.page.update()
+                return
+            self.close_dialog()
+            self.reg["email"] = email
+            self.reg_step = 2
+            self.render_register_step()
+
+        self.open_dialog(ft.AlertDialog(
+            modal=True, title=ft.Text("Verify email"),
+            content=ft.Column([ft.Text(f"Enter the code sent to {email}"), field, message], tight=True),
+            actions=[outline_button("Cancel", on_click=lambda e: self.close_dialog()),
+                     primary_button("Verify", on_click=verify)],
+        ))
 
     def reg_step_email(self):
         entity = self.reg_entity
@@ -638,45 +598,30 @@ class StayFinderApp:
                 except: pass
                 return
             
-            self.send_and_verify_otp(
-                email, 
-                "StayFinder - Email Verification OTP", 
-                lambda otp: f"Hello,\n\nYour 4-digit verification OTP for StayFinder registration is: {otp}\n\nBest Regards,\nTeam StayFinder", 
-                "Email", 
-                email, 
-                lambda: [self.reg.update({"email": email}), setattr(self, 'reg_step', 2), self.render_register_step()],
-                btn_ctrl=send_btn
-            )
-            
+            self.request_registration_code(email, send_btn, err)
+
         send_btn.on_click = cont
         return ft.Column([ft.Text("Verify your email:", size=14, color=TEXT), email_field, err, send_btn], spacing=10)
 
     def reg_step_mobile(self):
         mobile_field = styled_field("Mobile Number", keyboard=ft.KeyboardType.NUMBER, max_length=10)
         err = ft.Text("", color=DANGER, size=13)
-        send_btn = primary_button("Send OTP")
+        send_btn = primary_button("Continue")
 
         def cont(e):
             mobile = (mobile_field.value or "").strip()
-            if len(mobile) < 10:
+            if len(mobile) != 10 or not mobile.isdigit():
                 err.value = "Invalid mobile number."
                 try: self.page.update()
                 except: pass
                 return
             
-            target_email = self.reg["email"]
-            self.send_and_verify_otp(
-                target_email, 
-                "StayFinder - Mobile Number Verification OTP", 
-                lambda otp: f"Hello,\n\nYour 4-digit Mobile Verification OTP for number {mobile} is: {otp}\n\nBest Regards,\nTeam StayFinder", 
-                "Mobile", 
-                mobile, 
-                lambda: [self.reg.update({"mobile": mobile}), setattr(self, 'reg_step', 3), self.render_register_step()],
-                btn_ctrl=send_btn
-            )
-            
+            self.reg["mobile"] = mobile
+            self.reg_step = 3
+            self.render_register_step()
+
         send_btn.on_click = cont
-        return ft.Column([ft.Text("Verify mobile number (OTP will be sent to your verified email):", size=14, color=TEXT), mobile_field, err, send_btn], spacing=10)
+        return ft.Column([ft.Text("Enter your mobile number:", size=14, color=TEXT), mobile_field, err, send_btn], spacing=10)
 
     def reg_step_credentials(self):
         entity = self.reg_entity
