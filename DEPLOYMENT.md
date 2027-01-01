@@ -1,5 +1,24 @@
 # StayFinder on Vercel
 
+## Set up a new Supabase database
+
+1. In the new project's SQL Editor, run `supabase/migrations/001_stayfinder.sql`
+   once. It creates five empty tables in one transaction. It does not copy
+   existing data or change Supabase's managed Auth schema. If you already ran
+   it, skip it. Run `supabase/migrations/002_private_photos.sql` to create the
+   private `stayfinder-photos` bucket for profile and room images.
+2. Set `SUPABASE_URL` to `https://ftodcxbhphggjltcgzlb.supabase.co` and `SUPABASE_KEY` to its
+   publishable (or legacy anon) key for email OTP. Set `SUPABASE_SERVER_KEY`
+   to the same project's server secret (or legacy service_role key) in the
+   Vercel server environment. The Python server uses it for the private tables.
+   Keep this key out of browser code, Git, and chat.
+3. If using the admin portal, set `STAYFINDER_ADMIN_PASSWORD` to a new private
+   password for the admin login. Configure the new project's email settings
+   described below, deploy the updated code, and complete a test registration.
+   Check Authentication → Users for the verified identity and Table Editor →
+   users or owners for the completed profile. Check the saved photo_path and
+   matching Storage object, then open the photo in a new session.
+
 This is a server-side Flet application. Uploading the Python source as a static
 website does not start it. `app.py` exports the ASGI application, while
 `requirements.txt` installs the web runtime matching the existing Flet code.
@@ -49,11 +68,11 @@ sessions reside in an individual Python process; reconnecting to a different
 instance can lose the active UI session. Verify reconnection behavior before
 relying on this deployment for bookings.
 
-On Vercel, relative file writes use temporary storage. Existing photo paths and
-Excel exports are not durable across instances or deployments. Move persistent
-photos to object storage (such as Supabase Storage) before relying on photo
-uploads in production. On Vercel, registration uses the browser file picker
-and uploads through the app's HTTPS endpoint.
+New photos use private Storage. The server accepts JPEG, PNG, and WebP up to
+3 MiB and retrieves saved objects with server credentials. Legacy local photos
+can still display when the original files exist. If moving rows between projects,
+copy the referenced Storage objects to the same keys in the destination bucket.
+Temporary browser uploads and Excel reports use the app filesystem.
 
 Documentation:
 - https://vercel.com/docs/functions/runtimes/python

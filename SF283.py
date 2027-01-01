@@ -3,7 +3,6 @@ import hashlib
 import json
 import secrets
 import os
-import shutil
 import smtplib
 import threading
 import time
@@ -14,6 +13,7 @@ from email.message import EmailMessage
 from math import atan2, cos, radians, sin, sqrt
 
 import flet as ft
+from photo_storage import MAX_BYTES, is_stored, prepare_photo, read_photo, save_photo
 import openpyxl
 from openpyxl.styles import Alignment, Font, PatternFill
 from supabase import create_client, Client
@@ -35,10 +35,18 @@ APP_PASSWORD = os.environ.get("APP_PASSWORD", _local_settings.get("APP_PASSWORD"
 SUPPORT_EMAIL = "sandhyamali2008@gmail.com"
 
 # --- Supabase डिटेल्स येथे अचूक जोडले आहेत ---
-SUPABASE_URL = os.environ.get("SUPABASE_URL", _local_settings.get("SUPABASE_URL", ""))
-SUPABASE_KEY = os.environ.get("SUPABASE_KEY", _local_settings.get("SUPABASE_KEY", ""))
+SUPABASE_URL = (
+    os.environ.get("SUPABASE_URL") or _local_settings.get("SUPABASE_URL")
+    or "https://ftodcxbhphggjltcgzlb.supabase.co"
+).strip()
+SUPABASE_KEY = (os.environ.get("SUPABASE_KEY") or _local_settings.get("SUPABASE_KEY") or "").strip()
+SUPABASE_SERVER_KEY = (
+    os.environ.get("SUPABASE_SERVER_KEY") or _local_settings.get("SUPABASE_SERVER_KEY") or ""
+).strip()
 try:
-    supabase: Client = create_client(SUPABASE_URL, SUPABASE_KEY)
+    if not SUPABASE_SERVER_KEY:
+        raise ValueError("SUPABASE_SERVER_KEY is required for private tables and photos")
+    supabase: Client = create_client(SUPABASE_URL, SUPABASE_SERVER_KEY)
 except Exception as e:
     print(f"Supabase Connection Warning: {e}")
     supabase = None
@@ -355,9 +363,8 @@ def auto_export_to_excel():
 
 def image_file_to_control(path, width=340, height=220, radius=14):
     try:
-        if path and os.path.exists(path):
-            with open(path, "rb") as f:
-                b64 = base64.b64encode(f.read()).decode("utf-8")
+        if path:
+            b64 = base64.b64encode(read_photo(supabase, path)).decode("ascii")
             return ft.Image(src_base64=b64, width=width, height=height, fit=ft.ImageFit.COVER, border_radius=radius)
     except Exception:
         pass
@@ -408,9 +415,6 @@ class StayFinderApp:
         self.editing_room_id = None
 
         # Cross-platform FilePicker for web & mobile
-        self.file_picker = ft.FilePicker(on_result=self.on_file_picker_result)
-        page.overlay.append(self.file_picker)
-        self._active_picker_callback = None
 
         page.title = "StayFinder Khamgaon"
         page.bgcolor = BG
@@ -431,10 +435,44 @@ class StayFinderApp:
         page.add(ft.Column([self.header, ft.Divider(height=1, color=BORDER, thickness=1), self.body], expand=True, spacing=0))
         self.show_home()
 
-    def on_file_picker_result(self, e: ft.FilePickerResultEvent):
-        if e.files and self._active_picker_callback:
-            file_path = e.files[0].path
-            self._active_picker_callback(file_path)
+    def make_photo_picker(self, callback):
+        picker = ft.FilePicker()
+        pending = {}
+
+        def selected(e):
+            if not e.files:
+                return
+            file = e.files[0]
+            if file.size and file.size > MAX_BYTES:
+                self.snack("Choose a photo smaller than 3 MiB.", DANGER)
+                return
+            if not self.page.web and file.path:
+                callback(file.path)
+                return
+            name = secrets.token_hex(16)
+            pending[file.name] = name
+            picker.upload([ft.FilePickerUploadFile(file.name, upload_url=self.page.get_upload_url(name, 600))])
+
+        def uploaded(e):
+            if not e.error and e.progress != 1:
+                return
+            name = pending.pop(e.file_name, None)
+            if not name:
+                return
+            path = os.path.join("uploads", name)
+            try:
+                if e.error or not os.path.isfile(path):
+                    self.snack("Upload failed. Please select the photo again.", DANGER)
+                else:
+                    callback(path)
+            finally:
+                if os.path.isfile(path):
+                    os.remove(path)
+
+        picker.on_result = selected
+        picker.on_upload = uploaded
+        self.page.overlay.append(picker)
+        return picker
 
     def set_body(self, content, header_actions=None):
         self.header_action.controls = header_actions or []
@@ -496,7 +534,7 @@ class StayFinderApp:
         self.current_dialog = None
 
     def show_photo_dialog(self, path):
-        if not path or not os.path.exists(path):
+        if not path or not (is_stored(path) or os.path.isfile(path)):
             self.snack("No photo available.", WARNING)
             return
         dlg = ft.AlertDialog(modal=True, bgcolor=SURFACE, title=ft.Text("Photo", color=TEXT), content=image_file_to_control(path, width=420, height=420, radius=14), actions=[ft.TextButton("Close", on_click=lambda e: self.close_dialog())])
@@ -536,6 +574,11 @@ class StayFinderApp:
         self.set_body(self.wizard_wrapper(title, step, 4, content), [self.home_btn()])
 
     def request_registration_code(self, email, send_btn, err):
+        if not SUPABASE_KEY or supabase is None:
+            print("Registration unavailable: check SUPABASE_URL, SUPABASE_KEY and SUPABASE_SERVER_KEY", flush=True)
+            err.value = "Registration is temporarily unavailable."
+            self.page.update()
+            return
         send_btn.disabled = True
         err.value = ""
         self.page.update()
@@ -656,24 +699,6 @@ class StayFinderApp:
         hint = ft.Text("Click the button below to select your profile photo.", color=WARNING, size=14)
         capture_btn = primary_button("Select Photo & Register", icon=ft.Icons.CAMERA_FRONT_ROUNDED)
 
-        picker = ft.FilePicker()
-        self.page.overlay.append(picker)
-        self.page.update()
-        saved = {}
-
-        def on_result(e):
-            if e.files:
-                f = e.files[0]
-                saved["name"] = secrets.token_hex(16)
-                url = self.page.get_upload_url(saved["name"], 600)
-                picker.upload([ft.FilePickerUploadFile(f.name, upload_url=url)])
-
-        def on_upload(e):
-            if e.progress == 1:
-                handle_picked_path(os.path.join("uploads", saved["name"]))
-
-        picker.on_result = on_result
-        picker.on_upload = on_upload
 
         def pick_photo(e):
             from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -719,10 +744,15 @@ fetch(location.href,{method:'POST',body:this.files[0]})
             
         def handle_picked_path(path):
             if path and os.path.exists(path):
-                dest_path = f"profiles/{self.reg['email'].split('@')[0]}_{entity}.jpg"
-                shutil.copy(path, dest_path)
-                with open(dest_path, "rb") as f:
-                    preview_img.src_base64 = base64.b64encode(f.read()).decode("utf-8")
+                try:
+                    dest_path = save_photo(supabase, "profiles", prepare_photo(path))
+                except ValueError as exc:
+                    self.snack(str(exc), DANGER)
+                    return
+                except Exception as exc:
+                    print("Profile photo upload failed:", type(exc).__name__, flush=True)
+                    self.snack("Profile photo could not be saved. Please retry.", DANGER)
+                    return
                 hint.value = "Photo loaded successfully! Completing registration..."
                 hint.color = SUCCESS
                 try: self.page.update()
@@ -736,6 +766,7 @@ fetch(location.href,{method:'POST',body:this.files[0]})
                 except: pass
 
         if os.environ.get("VERCEL"):
+            picker = self.make_photo_picker(handle_picked_path)
             capture_btn.on_click = lambda e: picker.pick_files(
                 allow_multiple=False, file_type=ft.FilePickerFileType.IMAGE
             )
@@ -774,6 +805,8 @@ fetch(location.href,{method:'POST',body:this.files[0]})
                     }).execute()
             except Exception as e:
                 print(f"Supabase Write Error: {e}")
+                self.snack("Your profile could not be saved. Please retry.", DANGER)
+                return
         auto_export_to_excel()
         self.show_success_screen("Success!", "Account created successfully.", lambda e: self.show_login(entity), "Login Now")
 
@@ -786,9 +819,14 @@ fetch(location.href,{method:'POST',body:this.files[0]})
         
         def do_login(e):
             uid, pw = (id_field.value or "").strip(), pw_field.value or ""
-            if entity_type == "admin" and uid == "admin" and pw == "admin123":
-                self.session_role = "admin"
-                self.show_admin_dashboard()
+            if entity_type == "admin":
+                admin_password = os.environ.get("STAYFINDER_ADMIN_PASSWORD") or _local_settings.get("STAYFINDER_ADMIN_PASSWORD")
+                if uid == "admin" and admin_password and secrets.compare_digest(pw.encode(), admin_password.encode()):
+                    self.session_role = "admin"
+                    self.show_admin_dashboard()
+                else:
+                    err.value = "Invalid credentials."
+                    self.page.update()
                 return
                 
             table_name = "users" if entity_type == "user" else "owners"
@@ -1252,21 +1290,28 @@ fetch(location.href,{method:'POST',body:this.files[0]})
         photo_sec = ft.Container(content=image_file_to_control(self._room_photo_temp["path"], width=260, height=170) if is_edit else ft.Image(src_base64=TAMP_BLACK_B64, width=260, height=170))
 
         def select_room_photo(e):
-            self._active_picker_callback = lambda path: handle_room_picked(path)
-            self.file_picker.pick_files(allow_multiple=False, file_type=ft.FilePickerFileType.IMAGE)
+            room_picker.pick_files(allow_multiple=False, file_type=ft.FilePickerFileType.IMAGE)
 
         def handle_room_picked(path):
             if path and os.path.exists(path):
-                p = f"room_images/_pending_{int(time.time())}.jpg"
-                shutil.copy(path, p)
-                self._room_photo_temp["path"] = p
-                photo_sec.content = image_file_to_control(p, width=260, height=170)
+                try:
+                    prepared = prepare_photo(path)
+                except ValueError as exc:
+                    self.snack(str(exc), DANGER)
+                    return
+                except Exception as exc:
+                    print("Room photo upload failed:", type(exc).__name__, flush=True)
+                    self.snack("Room photo could not be saved. Please retry.", DANGER)
+                    return
+                self._room_photo_temp["prepared"] = prepared
+                photo_sec.content = ft.Image(src_base64=base64.b64encode(prepared[0]).decode("ascii"), width=260, height=170, fit=ft.ImageFit.COVER)
                 self.snack("Room Photo Selected Successfully!", SUCCESS)
                 try: self.page.update()
                 except: pass
             else:
                 self.snack("Could not load selected photo.", DANGER)
 
+        room_picker = self.make_photo_picker(handle_room_picked)
         cam_panel = primary_button("Select Room Photo", icon=ft.Icons.IMAGE_ROUNDED, on_click=select_room_photo)
         err_msg = ft.Text("", color=DANGER, size=13)
 
@@ -1283,7 +1328,7 @@ fetch(location.href,{method:'POST',body:this.files[0]})
                 except: pass
                 return
 
-            if not village_f.value or not taluka_f.value or not district_f.value or not lat.value or not lon.value or not rent.value or not deposit_amount_f.value or not self._room_photo_temp["path"]:
+            if not village_f.value or not taluka_f.value or not district_f.value or not lat.value or not lon.value or not rent.value or not deposit_amount_f.value or not (self._room_photo_temp["path"] or self._room_photo_temp.get("prepared")):
                 err_msg.value = "Please complete all fields and select a room photo."
                 try: self.page.update()
                 except: pass
@@ -1291,10 +1336,15 @@ fetch(location.href,{method:'POST',body:this.files[0]})
                 
             rid = self.editing_room_id if is_edit else get_next_room_id()
             t_val = (title_f.value or f"Room {rid}").strip()
-            final_path = f"room_images/{rid}_room.jpg"
-            
-            if self._room_photo_temp["path"] != final_path and os.path.exists(self._room_photo_temp["path"]):
-                shutil.copy(self._room_photo_temp["path"], final_path)
+            if self._room_photo_temp.get("prepared"):
+                try:
+                    self._room_photo_temp["path"] = save_photo(supabase, "rooms", self._room_photo_temp["prepared"])
+                except Exception as exc:
+                    print("Room photo upload failed:", type(exc).__name__, flush=True)
+                    self.snack("Room photo could not be saved. Please retry.", DANGER)
+                    return
+                del self._room_photo_temp["prepared"]
+            final_path = self._room_photo_temp["path"]
             
             rent_str = f"Rs. {rent.value.strip()}/-"
             safe_dep_str = f"{deposit_period_dd.value} Rs. {deposit_amount_f.value.strip()}/- (Refundable)"
@@ -1338,6 +1388,8 @@ fetch(location.href,{method:'POST',body:this.files[0]})
                     }).execute()
                 except Exception as e:
                     print(f"Room Write Error: {e}")
+                    self.snack("Room listing could not be saved. Please retry.", DANGER)
+                    return
             
             if is_edit:
                 self.snack(f"Room {rid} Updated Successfully!", SUCCESS)
@@ -1478,7 +1530,7 @@ fetch(location.href,{method:'POST',body:this.files[0]})
             photo_path = r.get("photo_path", "")
             
             display_str = f"{email} | {mobile} | ********"
-            has_photo = photo_path and os.path.exists(photo_path)
+            has_photo = photo_path and (is_stored(photo_path) or os.path.isfile(photo_path))
             
             def make_delete(t=table_name, target_email=email, name="User" if table_name=="users" else "Owner"): 
                 return lambda e: self.admin_delete_record(t, target_email, name)
